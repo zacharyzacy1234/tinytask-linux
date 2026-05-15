@@ -1,399 +1,173 @@
-#!/usr/bin/env python3
-"""
-TinyTask for Linux — PyQt6 edition
-Record & replay mouse/keyboard macros with loop, speed, save/load.
-"""
+#!/usr/bin/env python3.13
+import tkinter as tk
+from tkinter import filedialog, messagebox
+import threading
+import time
+import json
+from pynput import mouse, keyboard
 
-import sys, time, json, os, threading
-from PyQt6.QtWidgets import (
-    QApplication, QWidget, QVBoxLayout, QHBoxLayout,
-    QPushButton, QLabel, QSlider, QSpinBox, QFileDialog,
-    QMessageBox, QFrame, QSizePolicy
-)
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
-from PyQt6.QtGui import QFont
+class TinyTaskLinux:
+    def __init__(self, root):
+        self.root = root
+        self.root.title("TinyTask")
+        self.root.geometry("340x260") 
+        self.root.attributes("-topmost", True)
+        self.root.resizable(False, False)
 
-try:
-    from pynput import mouse, keyboard
-    from pynput.mouse import Button, Controller as MouseController
-    from pynput.keyboard import Key, Controller as KeyboardController
-except ImportError:
-    os.system(f"{sys.executable} -m pip install pynput --break-system-packages")
-    from pynput import mouse, keyboard
-    from pynput.mouse import Button, Controller as MouseController
-    from pynput.keyboard import Key, Controller as KeyboardController
+        self.macro_events = []
+        self.is_recording = False
+        self.is_playing = False
+        self.start_time = 0
+        self.loop_count = tk.StringVar(value="1")
+        self.speed = tk.StringVar(value="1.0")
 
+        self.mouse_listener = None
+        self.keyboard_listener = None
+        self.global_hotkey_listener = None
 
-# ── Recorder ─────────────────────────────────────────────────────────────────
+        self.create_widgets()
+        self.start_global_hotkeys()
 
-class MacroRecorder:
-    def __init__(self):
-        self.events = []
-        self._recording = False
-        self._last_time = None
-        self._ml = self._kl = None
+    def create_widgets(self):
+        main_frame = tk.Frame(self.root, padx=15, pady=15)
+        main_frame.pack(expand=True, fill="both")
 
-    def start(self):
-        self.events = []
-        self._recording = True
-        self._last_time = time.time()
-        self._ml = mouse.Listener(
-            on_move=self._move, on_click=self._click, on_scroll=self._scroll)
-        self._kl = keyboard.Listener(
-            on_press=self._kpress, on_release=self._krelease)
-        self._ml.start(); self._kl.start()
+        # 1. Action Buttons
+        top_btn_frame = tk.Frame(main_frame)
+        top_btn_frame.pack(fill="x", pady=(0, 10))
+        
+        self.record_btn = tk.Button(top_btn_frame, text="⏺ Rec (F8)", bg="#ffcccc", height=2, command=self.toggle_record)
+        self.record_btn.pack(side="left", expand=True, fill="x", padx=(0, 5))
 
-    def stop(self):
-        self._recording = False
-        if self._ml: self._ml.stop()
-        if self._kl: self._kl.stop()
+        self.play_btn = tk.Button(top_btn_frame, text="▶ Play (F12)", bg="#ccffcc", height=2, command=self.start_playback)
+        self.play_btn.pack(side="left", expand=True, fill="x", padx=(5, 0))
 
-    def _dt(self):
-        now = time.time(); d = now - self._last_time
-        self._last_time = now; return d
+        # 2. Macro Tools
+        tools_group = tk.LabelFrame(main_frame, text="Macro Tools", padx=10, pady=10)
+        tools_group.pack(fill="x", pady=5)
+        tools_group.columnconfigure((0, 1, 2), weight=1)
+        
+        tk.Button(tools_group, text="📂 Open", command=self.load_macro).grid(row=0, column=0, sticky="ew", padx=2)
+        tk.Button(tools_group, text="💾 Save", command=self.save_macro).grid(row=0, column=1, sticky="ew", padx=2)
+        tk.Button(tools_group, text="🗑 Clear", command=self.clear_macro).grid(row=0, column=2, sticky="ew", padx=2)
 
-    def _move(self, x, y):
-        if self._recording:
-            self.events.append({"type":"move","x":x,"y":y,"delay":self._dt()})
+        # 3. Settings
+        settings_frame = tk.Frame(main_frame, pady=10)
+        settings_frame.pack(fill="x")
+        settings_frame.columnconfigure(1, weight=1)
 
-    def _click(self, x, y, button, pressed):
-        if self._recording:
-            self.events.append({"type":"click","x":x,"y":y,
-                "button":button.name,"pressed":pressed,"delay":self._dt()})
+        tk.Label(settings_frame, text="⚡ Speed:").grid(row=0, column=0, sticky="w", padx=(0, 5))
+        tk.Entry(settings_frame, textvariable=self.speed, width=8).grid(row=0, column=1, sticky="w", pady=2)
+        tk.Label(settings_frame, text="(e.g. 2.0)", fg="gray").grid(row=0, column=2, sticky="w", padx=5)
 
-    def _scroll(self, x, y, dx, dy):
-        if self._recording:
-            self.events.append({"type":"scroll","x":x,"y":y,
-                "dx":dx,"dy":dy,"delay":self._dt()})
+        tk.Label(settings_frame, text="🔁 Loops:").grid(row=1, column=0, sticky="w", padx=(0, 5))
+        tk.Entry(settings_frame, textvariable=self.loop_count, width=8).grid(row=1, column=1, sticky="w", pady=2)
+        tk.Label(settings_frame, text="(0=∞)", fg="gray").grid(row=1, column=2, sticky="w", padx=5)
 
-    def _kpress(self, key):
-        if self._recording:
-            self.events.append({"type":"key_press","key":self._ks(key),"delay":self._dt()})
+        # 4. Stop Button
+        self.stop_btn = tk.Button(main_frame, text="■ Stop Execution", state=tk.DISABLED, command=self.stop_all)
+        self.stop_btn.pack(fill="x", pady=(10, 0))
 
-    def _krelease(self, key):
-        if self._recording:
-            self.events.append({"type":"key_release","key":self._ks(key),"delay":self._dt()})
-
-    def _ks(self, key):
-        try: return key.char
-        except: return str(key)
-
-    def save(self, path):
-        with open(path, "w") as f: json.dump(self.events, f, indent=2)
-
-    def load(self, path):
-        with open(path, "r") as f: self.events = json.load(f)
-
-
-# ── Player ────────────────────────────────────────────────────────────────────
-
-class MacroPlayer:
-    def __init__(self):
-        self._m = MouseController()
-        self._k = KeyboardController()
-        self._playing = False
-
-    def play(self, events, speed=1.0, loops=1, on_done=None):
-        self._playing = True
-        threading.Thread(target=self._run,
-            args=(events, speed, loops, on_done), daemon=True).start()
-
-    def stop(self): self._playing = False
-
-    def _run(self, events, speed, loops, on_done):
-        done = 0
-        while self._playing:
-            for e in events:
-                if not self._playing: break
-                time.sleep(max(e.get("delay", 0) / max(speed, 0.1), 0))
-                self._dispatch(e)
-            done += 1
-            if loops != 0 and done >= loops: break
-        self._playing = False
-        if on_done: on_done()
-
-    def _dispatch(self, e):
-        t = e["type"]
-        try:
-            if t == "move":
-                self._m.position = (e["x"], e["y"])
-            elif t == "click":
-                btn = Button.left if e["button"]=="left" else (
-                    Button.right if e["button"]=="right" else Button.middle)
-                self._m.position = (e["x"], e["y"])
-                (self._m.press if e["pressed"] else self._m.release)(btn)
-            elif t == "scroll":
-                self._m.scroll(e["dx"], e["dy"])
-            elif t == "key_press":
-                k = self._pk(e["key"])
-                if k: self._k.press(k)
-            elif t == "key_release":
-                k = self._pk(e["key"])
-                if k: self._k.release(k)
-        except: pass
-
-    def _pk(self, s):
-        if len(s) == 1: return s
-        s = s.replace("Key.", "")
-        return getattr(Key, s, None)
-
-
-# ── Signals ───────────────────────────────────────────────────────────────────
-
-class Signals(QObject):
-    play_done = pyqtSignal()
-    event_count = pyqtSignal(int)
-
-
-# ── Main Window ───────────────────────────────────────────────────────────────
-
-class TinyTask(QWidget):
-    def __init__(self):
-        super().__init__()
-        self.recorder = MacroRecorder()
-        self.player   = MacroPlayer()
-        self.signals  = Signals()
-        self._recording = False
-        self._playing   = False
-        self._file      = None
-
-        self.signals.play_done.connect(self._on_play_done)
-        self.signals.event_count.connect(self._update_count)
-
-        self._pulse_timer = QTimer()
-        self._pulse_timer.timeout.connect(self._pulse)
-
-        self._build()
-        self.setWindowTitle("TinyTask for Linux")
-        self.setFixedSize(420, 230)
-        self.setWindowFlags(self.windowFlags() | Qt.WindowType.WindowStaysOnTopHint)
-        self._apply_theme()
-
-    def _apply_theme(self):
-        self.setStyleSheet("""
-            QWidget {
-                background-color: #1e1e2e;
-                color: #cdd6f4;
-                font-family: 'Courier New', monospace;
-            }
-            QPushButton {
-                background-color: #313244;
-                color: #cdd6f4;
-                border: none;
-                border-radius: 6px;
-                padding: 7px 14px;
-                font-size: 12px;
-                font-weight: bold;
-                font-family: 'Courier New', monospace;
-            }
-            QPushButton:hover { background-color: #45475a; }
-            QPushButton:pressed { background-color: #585b70; }
-            QPushButton#record { color: #f38ba8; }
-            QPushButton#play   { color: #a6e3a1; }
-            QPushButton#stop   { color: #f9e2af; }
-            QPushButton#save   { color: #89b4fa; }
-            QPushButton#load   { color: #89b4fa; }
-            QPushButton#clear  { color: #fab387; }
-            QSlider::groove:horizontal {
-                background: #313244; height: 4px; border-radius: 2px;
-            }
-            QSlider::handle:horizontal {
-                background: #89b4fa; width: 14px; height: 14px;
-                margin: -5px 0; border-radius: 7px;
-            }
-            QSlider::sub-page:horizontal { background: #89b4fa; border-radius: 2px; }
-            QSpinBox {
-                background-color: #313244;
-                color: #cdd6f4;
-                border: 1px solid #45475a;
-                border-radius: 4px;
-                padding: 3px 6px;
-                font-family: 'Courier New', monospace;
-                font-size: 12px;
-            }
-            QFrame#divider { background-color: #313244; }
-            QLabel#title {
-                color: #89b4fa;
-                font-size: 16px;
-                font-weight: bold;
-            }
-            QLabel#subtitle { color: #6c7086; font-size: 10px; }
-            QLabel#status   { font-size: 11px; }
-            QLabel#muted    { color: #6c7086; font-size: 11px; }
-        """)
-
-    def _build(self):
-        root = QVBoxLayout(self)
-        root.setContentsMargins(16, 12, 16, 12)
-        root.setSpacing(10)
-
-        title_row = QHBoxLayout()
-        t = QLabel("⬛ TinyTask"); t.setObjectName("title")
-        s = QLabel("for Linux");  s.setObjectName("subtitle")
-        s.setAlignment(Qt.AlignmentFlag.AlignBottom)
-        title_row.addWidget(t); title_row.addWidget(s); title_row.addStretch()
-        root.addLayout(title_row)
-
-        btn_row = QHBoxLayout(); btn_row.setSpacing(8)
-        self.btn_record = self._btn("⏺  Record", "record", self.toggle_record)
-        self.btn_play   = self._btn("▶  Play",   "play",   self.toggle_play)
-        self.btn_stop   = self._btn("■  Stop",   "stop",   self.stop_all)
-        for b in (self.btn_record, self.btn_play, self.btn_stop):
-            btn_row.addWidget(b)
-        root.addLayout(btn_row)
-
-        div = QFrame(); div.setObjectName("divider")
-        div.setFrameShape(QFrame.Shape.HLine); div.setFixedHeight(1)
-        root.addWidget(div)
-
-        settings_row = QHBoxLayout(); settings_row.setSpacing(10)
-        settings_row.addWidget(self._lbl("Speed:"))
-        self.speed_slider = QSlider(Qt.Orientation.Horizontal)
-        self.speed_slider.setRange(1, 50); self.speed_slider.setValue(10)
-        self.speed_slider.setFixedWidth(110)
-        self.speed_slider.valueChanged.connect(self._on_speed)
-        settings_row.addWidget(self.speed_slider)
-        self.speed_label = self._lbl("1.0×"); self.speed_label.setFixedWidth(36)
-        settings_row.addWidget(self.speed_label)
-        settings_row.addSpacing(10)
-        settings_row.addWidget(self._lbl("Loops:"))
-        self.loop_spin = QSpinBox()
-        self.loop_spin.setRange(0, 9999); self.loop_spin.setValue(1)
-        self.loop_spin.setFixedWidth(64); self.loop_spin.setToolTip("0 = infinite")
-        settings_row.addWidget(self.loop_spin)
-        settings_row.addWidget(self._lbl("(0=∞)"))
-        settings_row.addStretch()
-        root.addLayout(settings_row)
-
-        file_row = QHBoxLayout(); file_row.setSpacing(6)
-        for txt, name, fn in [
-            ("💾 Save","save",self.save_macro),
-            ("📂 Load","load",self.load_macro),
-            ("🗑  Clear","clear",self.clear_macro),
-        ]:
-            b = QPushButton(txt); b.setObjectName(name)
-            b.clicked.connect(fn); file_row.addWidget(b)
-        self.file_label = QLabel("No file"); self.file_label.setObjectName("muted")
-        self.file_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.file_label.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
-        file_row.addWidget(self.file_label)
-        root.addLayout(file_row)
-
-        status_row = QHBoxLayout()
-        self.count_label  = QLabel("Events: 0"); self.count_label.setObjectName("muted")
-        self.status_dot   = QLabel("●");         self.status_dot.setObjectName("muted")
-        self.status_label = QLabel("Ready");     self.status_label.setObjectName("status")
-        status_row.addWidget(self.count_label); status_row.addStretch()
-        status_row.addWidget(self.status_label); status_row.addWidget(self.status_dot)
-        root.addLayout(status_row)
-
-    def _btn(self, text, name, slot):
-        b = QPushButton(text); b.setObjectName(name); b.clicked.connect(slot); return b
-
-    def _lbl(self, text):
-        l = QLabel(text); l.setObjectName("muted"); return l
+    def start_global_hotkeys(self):
+        # FIXED: Changed GlobalHotkeys to GlobalHotKeys (Capital K)
+        self.global_hotkey_listener = keyboard.GlobalHotKeys({
+            '<f8>': lambda: self.root.after(0, self.toggle_record),
+            '<f12>': lambda: self.root.after(0, self.start_playback)
+        })
+        self.global_hotkey_listener.start()
 
     def toggle_record(self):
-        if self._playing:
-            QMessageBox.warning(self, "Busy", "Stop playback first."); return
-        if not self._recording:
-            self._recording = True
-            self.btn_record.setText("⏹  Stop Rec")
-            self._set_status("Recording…", "#f38ba8")
-            self.recorder.start()
-            self._pulse_timer.start(200)
+        if not self.is_recording:
+            if self.is_playing: self.stop_all()
+            self.macro_events = []
+            self.is_recording = True
+            self.start_time = time.time()
+            self.record_btn.config(text="Recording...", bg="#ff0000", fg="white")
+            self.play_btn.config(state=tk.DISABLED)
+            self.stop_btn.config(state=tk.NORMAL)
+            self.mouse_listener = mouse.Listener(on_move=self.on_move, on_click=self.on_click, on_scroll=self.on_scroll)
+            self.keyboard_listener = keyboard.Listener(on_press=self.on_press, on_release=self.on_release)
+            self.mouse_listener.start(); self.keyboard_listener.start()
         else:
-            self._stop_recording()
-
-    def _stop_recording(self):
-        self._recording = False
-        self._pulse_timer.stop()
-        self.recorder.stop()
-        self.btn_record.setText("⏺  Record")
-        n = len(self.recorder.events)
-        self._update_count(n)
-        self._set_status(f"Recorded {n} events", "#a6e3a1")
-
-    def toggle_play(self):
-        if self._recording:
-            QMessageBox.warning(self, "Busy", "Stop recording first."); return
-        if not self.recorder.events:
-            QMessageBox.information(self, "Empty", "Record or load a macro first."); return
-        if self._playing:
-            self.player.stop(); return
-        self._playing = True
-        self.btn_play.setText("⏸  Stop")
-        speed = self.speed_slider.value() / 10.0
-        loops = self.loop_spin.value()
-        self._set_status("Playing…", "#a6e3a1")
-        self.player.play(self.recorder.events, speed=speed, loops=loops,
-                         on_done=lambda: self.signals.play_done.emit())
+            self.stop_all()
 
     def stop_all(self):
-        if self._recording: self._stop_recording()
-        if self._playing:   self.player.stop()
+        if self.is_recording:
+            self.is_recording = False
+            if self.mouse_listener: self.mouse_listener.stop()
+            if self.keyboard_listener: self.keyboard_listener.stop()
+        self.is_playing = False
+        self.record_btn.config(text="⏺ Rec (F8)", bg="#ffcccc", fg="black", state=tk.NORMAL)
+        self.play_btn.config(text="▶ Play (F12)", bg="#ccffcc", fg="black", state=tk.NORMAL)
+        self.stop_btn.config(state=tk.DISABLED)
 
-    def _on_play_done(self):
-        self._playing = False
-        self.btn_play.setText("▶  Play")
-        self._set_status("Done", "#89b4fa")
+    def add_event(self, event_type, data):
+        if self.is_recording:
+            if event_type in ["key_press", "key_release"] and data.get("key") == "Key.f8": return
+            self.macro_events.append({"time": time.time() - self.start_time, "type": event_type, "data": data})
+
+    def on_move(self, x, y): self.add_event("mouse_move", {"x": x, "y": y})
+    def on_click(self, x, y, button, pressed): self.add_event("mouse_click", {"x": x, "y": y, "button": button.name, "pressed": pressed})
+    def on_scroll(self, x, y, dx, dy): self.add_event("mouse_scroll", {"x": x, "y": y, "dx": dx, "dy": dy})
+    def on_press(self, key): self.add_event("key_press", {"key": str(key)})
+    def on_release(self, key): self.add_event("key_release", {"key": str(key)})
+
+    def start_playback(self):
+        if self.is_recording or not self.macro_events: return
+        self.is_playing = True
+        self.play_btn.config(text="Playing...", bg="#00ff00")
+        self.record_btn.config(state=tk.DISABLED)
+        self.stop_btn.config(state=tk.NORMAL)
+        threading.Thread(target=self.playback_worker, daemon=True).start()
+
+    def playback_worker(self):
+        m_controller = mouse.Controller(); k_controller = keyboard.Controller()
+        try:
+            loops = int(self.loop_count.get()); speed = float(self.speed.get())
+        except:
+            loops = 1; speed = 1.0
+        current_loop = 0
+        while (loops == 0 or current_loop < loops) and self.is_playing:
+            last_time = 0
+            for event in self.macro_events:
+                if not self.is_playing: break
+                time.sleep(max(0, (event["time"] - last_time) / max(0.1, speed)))
+                last_time = event["time"]
+                self.execute_event(event, m_controller, k_controller)
+            current_loop += 1
+        self.root.after(0, self.stop_all)
+
+    def execute_event(self, event, m_ctrl, k_ctrl):
+        etype, data = event["type"], event["data"]
+        if etype == "mouse_move": m_ctrl.position = (data["x"], data["y"])
+        elif etype == "mouse_click":
+            m_ctrl.position = (data["x"], data["y"])
+            btn = getattr(mouse.Button, data["button"])
+            if data["pressed"]: m_ctrl.press(btn)
+            else: m_ctrl.release(btn)
+        elif etype == "mouse_scroll": m_ctrl.scroll(data["dx"], data["dy"])
+        elif etype in ["key_press", "key_release"]:
+            k = getattr(keyboard.Key, data["key"].split(".")[1]) if data["key"].startswith("Key.") else data["key"].strip("'")
+            if etype == "key_press": k_ctrl.press(k)
+            else: k_ctrl.release(k)
 
     def save_macro(self):
-        if not self.recorder.events:
-            QMessageBox.information(self, "Empty", "Nothing to save."); return
-        path, _ = QFileDialog.getSaveFileName(self, "Save Macro", "",
-            "TinyTask Linux (*.ttl);;JSON (*.json);;All (*)")
-        if path:
-            self.recorder.save(path)
-            self._file = path
-            self.file_label.setText(os.path.basename(path))
-            self._set_status("Saved", "#a6e3a1")
+        if self.macro_events:
+            path = filedialog.asksaveasfilename(defaultextension=".ttl", filetypes=[("TinyTask Linux", "*.ttl")])
+            if path:
+                with open(path, 'w') as f: json.dump(self.macro_events, f)
 
     def load_macro(self):
-        path, _ = QFileDialog.getOpenFileName(self, "Load Macro", "",
-            "TinyTask Linux (*.ttl);;JSON (*.json);;All (*)")
+        path = filedialog.askopenfilename(filetypes=[("TinyTask Linux", "*.ttl")])
         if path:
-            try:
-                self.recorder.load(path)
-                self._file = path
-                self.file_label.setText(os.path.basename(path))
-                n = len(self.recorder.events)
-                self._update_count(n)
-                self._set_status(f"Loaded {n} events", "#89b4fa")
-            except Exception as e:
-                QMessageBox.critical(self, "Error", str(e))
+            with open(path, 'r') as f: self.macro_events = json.load(f)
+            messagebox.showinfo("Success", "Loaded!")
 
     def clear_macro(self):
-        if QMessageBox.question(self, "Clear", "Clear current macro?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        ) == QMessageBox.StandardButton.Yes:
-            self.recorder.events = []
-            self._file = None
-            self.file_label.setText("No file")
-            self._update_count(0)
-            self._set_status("Cleared", "#f9e2af")
-
-    def _set_status(self, text, color="#6c7086"):
-        self.status_label.setText(text)
-        self.status_label.setStyleSheet(f"color: {color}; font-size: 11px;")
-        self.status_dot.setStyleSheet(f"color: {color};")
-
-    def _update_count(self, n):
-        self.count_label.setText(f"Events: {n}")
-
-    def _on_speed(self, val):
-        self.speed_label.setText(f"{val/10:.1f}×")
-
-    def _pulse(self):
-        self._update_count(len(self.recorder.events))
-
-
-def main():
-    app = QApplication(sys.argv)
-    app.setApplicationName("TinyTask for Linux")
-    win = TinyTask()
-    win.show()
-    sys.exit(app.exec())
+        self.macro_events = []
+        messagebox.showinfo("Cleared", "Wiped!")
 
 if __name__ == "__main__":
-    main()
+    root = tk.Tk()
+    app = TinyTaskLinux(root)
+    root.mainloop()
